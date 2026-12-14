@@ -40,6 +40,7 @@ import java.security.cert.TrustAnchor;
 import java.security.cert.X509CertSelector;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.EnumSet;
@@ -184,6 +185,19 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, false, true, true, ocspPort));
     }
 
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspResponderHttpError_ServerVerifiesClientCertificateOnly() throws Exception {
+        testOCSPWithClientResponder(OCSP_CLIENT_CERT_GOOD_RESPONSE, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, 0,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspResponseTooLarge_ServerVerifiesClientCertificateOnly() throws Exception {
+        // A valid "good" response followed by enough padding to exceed the maximum permitted OCSP response size
+        testOCSPWithClientResponder(OCSP_CLIENT_CERT_GOOD_RESPONSE, HttpServletResponse.SC_OK, 200 * 1024,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
     @FunctionalInterface
     private interface TestOCSPAction {
         void execute() throws Exception;
@@ -191,11 +205,17 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private void testOCSPWithClientResponder(String clientResponsePath, TestOCSPAction testOCSPAction)
             throws Exception {
+        testOCSPWithClientResponder(clientResponsePath, HttpServletResponse.SC_OK, 0, testOCSPAction);
+    }
+
+    private void testOCSPWithClientResponder(String clientResponsePath, int responseStatus, int responsePadding,
+            TestOCSPAction testOCSPAction) throws Exception {
         final int ocspResponderPortForClient = 8889;
         Assume.assumeTrue("Port " + ocspResponderPortForClient + " is not available.",
                 isPortAvailable(ocspResponderPortForClient));
         try (FakeOcspResponder fakeOcspResponder = new FakeOcspResponder(
-                Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()), ocspResponderPortForClient)) {
+                Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()), ocspResponderPortForClient,
+                responseStatus, responsePadding)) {
             fakeOcspResponder.start();
             testOCSPAction.execute();
         }
@@ -354,21 +374,32 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private static class FakeOcspResponder implements Closeable {
         private final byte[] ocspResponse;
+        private final int responseStatus;
+        private final int responsePadding;
         private HttpServer server;
         private int port;
 
         FakeOcspResponder(byte[] ocspResponse, int port) {
+            this(ocspResponse, port, HttpServletResponse.SC_OK, 0);
+        }
+
+        FakeOcspResponder(byte[] ocspResponse, int port, int responseStatus, int responsePadding) {
             this.ocspResponse = ocspResponse;
             this.port = port;
+            this.responseStatus = responseStatus;
+            this.responsePadding = responsePadding;
         }
 
         void start() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
             server.createContext("/ocsp", httpExchange -> {
                 byte[] body = ocspResponse;
+                if (responsePadding > 0) {
+                    body = Arrays.copyOf(ocspResponse, ocspResponse.length + responsePadding);
+                }
                 Headers headers = httpExchange.getResponseHeaders();
                 headers.add("Content-Type", "application/ocsp-response");
-                httpExchange.sendResponseHeaders(HttpServletResponse.SC_OK, body.length);
+                httpExchange.sendResponseHeaders(responseStatus, body.length);
                 try (OutputStream os = httpExchange.getResponseBody()) {
                     os.write(body);
                 }
